@@ -1,0 +1,1359 @@
+From b27522bdc4367c40072278fd7de4b6c501922b39 Mon Sep 17 00:00:00 2001
+From: Johannes Habel <EchterAlsFake@proton.me>
+Date: Sat, 28 Nov 2026 18:22:31 +0100
+Subject: [PATCH] Add opt-in surface query cache and OGRE pacing fixes for
+ Sword of Chaos 9.0.2
+
+---
+ src/app.rs                |   3 +
+ src/elf.rs                |   9 +-
+ src/imports/activity.rs   |   8 +
+ src/imports/egl.rs        |  55 ++-
+ src/imports/libc_calls.rs |   3 +
+ src/lib.rs                |   2 +
+ src/soc_pacing.rs         | 246 +++++++++++
+ src/soc_surface_cache.rs  | 831 ++++++++++++++++++++++++++++++++++++++
+ src/wraps.rs              |   6 +
+ 9 files changed, 1152 insertions(+), 11 deletions(-)
+ create mode 100644 src/soc_pacing.rs
+ create mode 100644 src/soc_surface_cache.rs
+
+diff --git a/src/app.rs b/src/app.rs
+index 9d73b1d..bf6663f 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -516,6 +516,9 @@ pub fn forward(env: *mut JNIEnv, symbol: &str, address: &AtomicU32, args: &[Host
+         Some(HostArg::Object(owner)) => *owner,
+         _ => std::ptr::null_mut(),
+     };
++    if symbol.ends_with("_nativeOnSurfaceChanged") || symbol.ends_with("_nativeOnPause") || symbol.ends_with("_nativeOnResume") {
++        crate::soc_surface_cache::invalidate_all();
++    }
+     if symbol.ends_with("_nativeOnSurfaceChanged") || symbol.ends_with("_nativeInit") {
+         request_refresh_rate(env, owner);
+     } else if REFRESH_PENDING.load(Ordering::Relaxed) {
+diff --git a/src/elf.rs b/src/elf.rs
+index 88bcc61..1d40662 100644
+--- a/src/elf.rs
++++ b/src/elf.rs
+@@ -259,9 +259,13 @@ impl Loader {
+         // Functions the bridge steps into (wraps.rs), before any code here runs.
+         for index in 1..library.symbol_count {
+             let symbol = library.symbol(uc, index);
+-            if symbol.defined && symbol.kind == STT_FUNC && crate::wraps::wanted(&library.name, &symbol.name) {
++            if symbol.defined && symbol.kind == STT_FUNC {
+                 let size = memory.read_u32(library.symbol_table + index * 16 + 8);
+-                crate::wraps::wrap(&library.name, &symbol.name, base + symbol.value, size);
++                let entry = base + symbol.value;
++                crate::soc_pacing::register_symbol(&library.name, &symbol.name, entry, size);
++                if crate::wraps::wanted(&library.name, &symbol.name) {
++                    crate::wraps::wrap(&library.name, &symbol.name, entry, size);
++                }
+             }
+         }
+ 
+@@ -279,6 +283,7 @@ impl Loader {
+         for (export, address) in library.exports(uc) {
+             shared().guest_exports.entry(export).or_insert(address);
+         }
++        crate::soc_surface_cache::register_library(&library.name, library.base, library.size);
+         self.libraries.push(library);
+         Ok(self.libraries.len() - 1)
+     }
+diff --git a/src/imports/activity.rs b/src/imports/activity.rs
+index 400de34..0b27741 100644
+--- a/src/imports/activity.rs
++++ b/src/imports/activity.rs
+@@ -268,9 +268,11 @@ mod host {
+         forward(activity, ON_START, &[]);
+     }
+     extern "C" fn on_resume(activity: *mut Activity) {
++        crate::soc_surface_cache::invalidate_all();
+         forward(activity, ON_RESUME, &[]);
+     }
+     extern "C" fn on_pause(activity: *mut Activity) {
++        crate::soc_surface_cache::invalidate_all();
+         forward(activity, ON_PAUSE, &[]);
+     }
+     extern "C" fn on_stop(activity: *mut Activity) {
+@@ -281,6 +283,7 @@ mod host {
+         ACTIVITIES.lock().unwrap().retain(|(host, _)| *host != activity as usize);
+     }
+     extern "C" fn on_configuration_changed(activity: *mut Activity) {
++        crate::soc_surface_cache::invalidate_all();
+         forward(activity, ON_CONFIGURATION_CHANGED, &[]);
+     }
+     extern "C" fn on_low_memory(activity: *mut Activity) {
+@@ -290,15 +293,19 @@ mod host {
+         forward(activity, ON_WINDOW_FOCUS_CHANGED, &[focused as u32]);
+     }
+     extern "C" fn on_native_window_created(activity: *mut Activity, window: Pointer) {
++        crate::soc_surface_cache::invalidate_all();
+         forward(activity, ON_NATIVE_WINDOW_CREATED, &[egl::handle_for(window)]);
+     }
+     extern "C" fn on_native_window_resized(activity: *mut Activity, window: Pointer) {
++        crate::soc_surface_cache::invalidate_all();
+         forward(activity, ON_NATIVE_WINDOW_RESIZED, &[egl::handle_for(window)]);
+     }
+     extern "C" fn on_native_window_redraw_needed(activity: *mut Activity, window: Pointer) {
++        crate::soc_surface_cache::invalidate_all();
+         forward(activity, ON_NATIVE_WINDOW_REDRAW_NEEDED, &[egl::handle_for(window)]);
+     }
+     extern "C" fn on_native_window_destroyed(activity: *mut Activity, window: Pointer) {
++        crate::soc_surface_cache::invalidate_all();
+         forward(activity, ON_NATIVE_WINDOW_DESTROYED, &[egl::handle_for(window)]);
+     }
+     extern "C" fn on_input_queue_created(activity: *mut Activity, queue: Pointer) {
+@@ -308,6 +315,7 @@ mod host {
+         forward(activity, ON_INPUT_QUEUE_DESTROYED, &[egl::handle_for(queue)]);
+     }
+     extern "C" fn on_content_rect_changed(activity: *mut Activity, rect: *const [i32; 4]) {
++        crate::soc_surface_cache::invalidate_all();
+         let Some(guest) = guest_activity(activity) else { return };
+         let scratch = guest + GUEST_ACTIVITY_SIZE + GUEST_CALLBACKS_SIZE;
+         let rect = unsafe { *rect };
+diff --git a/src/imports/egl.rs b/src/imports/egl.rs
+index 795b429..ef061fe 100644
+--- a/src/imports/egl.rs
++++ b/src/imports/egl.rs
+@@ -89,7 +89,7 @@ mod host {
+ 
+     use crate::handler;
+     use crate::imports::jni_host;
+-    use crate::runtime::{mem, shared, ArgSource, Handler, Ret};
++    use crate::runtime::{mem, shared, ArgSource, GuestCpu, Handler, Ret};
+ 
+     type Pointer = *mut c_void;
+ 
+@@ -332,7 +332,11 @@ mod host {
+                 let (display, major, minor) = (host(a.u32()), a.u32(), a.u32());
+                 Ret::U32(unsafe { eglInitialize(display, int_pointer(major), int_pointer(minor)) })
+             }),
+-            "eglTerminate" => handler!(|uc, a| Ret::U32(unsafe { eglTerminate(host(a.u32())) })),
++            "eglTerminate" => handler!(|uc, a| {
++                let display_handle = a.u32();
++                crate::soc_surface_cache::on_display_terminated(display_handle);
++                Ret::U32(unsafe { eglTerminate(host(display_handle)) })
++            }),
+             "eglBindAPI" => handler!(|uc, a| Ret::U32(unsafe { eglBindAPI(a.u32()) })),
+             "eglQueryAPI" => handler!(|uc, a| Ret::U32(unsafe { eglQueryAPI() })),
+             "eglReleaseThread" => handler!(|uc, a| Ret::U32(unsafe { eglReleaseThread() })),
+@@ -368,19 +372,47 @@ mod host {
+                 Ret::U32(unsafe { eglGetConfigAttrib(display, config, attribute, int_pointer(value)) })
+             }),
+             "eglCreateWindowSurface" => handler!(|uc, a| {
+-                let (display, config, window, attributes) = (host(a.u32()), host(a.u32()), host(a.u32()), a.u32());
+-                Ret::U32(guest(unsafe { eglCreateWindowSurface(display, config, window, int_pointer(attributes)) }))
++                let display_handle = a.u32();
++                let (display, config, window, attributes) = (host(display_handle), host(a.u32()), host(a.u32()), a.u32());
++                let surface = guest(unsafe { eglCreateWindowSurface(display, config, window, int_pointer(attributes)) });
++                if surface != 0 {
++                    crate::soc_surface_cache::on_window_surface_created(display_handle, surface);
++                }
++                Ret::U32(surface)
+             }),
+             "eglCreatePbufferSurface" => handler!(|uc, a| {
+                 let (display, config, attributes) = (host(a.u32()), host(a.u32()), a.u32());
+                 Ret::U32(guest(unsafe { eglCreatePbufferSurface(display, config, int_pointer(attributes)) }))
+             }),
+             "eglDestroySurface" => handler!(|uc, a| {
+-                let (display, surface) = (host(a.u32()), host(a.u32()));
+-                Ret::U32(unsafe { eglDestroySurface(display, surface) })
++                let (display_handle, surface_handle) = (a.u32(), a.u32());
++                crate::soc_surface_cache::on_surface_destroyed(display_handle, surface_handle);
++                Ret::U32(unsafe { eglDestroySurface(host(display_handle), host(surface_handle)) })
+             }),
+             "eglQuerySurface" => handler!(|uc, a| {
+-                let (display, surface, attribute, value) = (host(a.u32()), host(a.u32()), a.i32(), a.u32());
++                let (display_handle, surface_handle, attribute, value) = (a.u32(), a.u32(), a.i32(), a.u32());
++                let (display, surface) = (host(display_handle), host(surface_handle));
++                if value != 0 {
++                    if let Some(result) = crate::soc_surface_cache::query_surface(
++                        display_handle,
++                        surface_handle,
++                        attribute,
++                        uc.reg(14),
++                        |attr| {
++                            let mut queried = 0i32;
++                            let ok = unsafe { eglQuerySurface(display, surface, attr, &mut queried) };
++                            (ok != 0).then_some(queried)
++                        },
++                    ) {
++                        return match result {
++                            Some(queried) => {
++                                mem().write_u32(value, queried as u32);
++                                Ret::U32(1)
++                            }
++                            None => Ret::U32(0),
++                        };
++                    }
++                }
+                 Ret::U32(unsafe { eglQuerySurface(display, surface, attribute, int_pointer(value)) })
+             }),
+             "eglSurfaceAttrib" => handler!(|uc, a| {
+@@ -408,8 +440,12 @@ mod host {
+                 Ret::U32(unsafe { eglQueryContext(display, context, attribute, int_pointer(value)) })
+             }),
+             "eglMakeCurrent" => handler!(|uc, a| {
+-                let (display, draw, read, context) = (host(a.u32()), host(a.u32()), host(a.u32()), host(a.u32()));
+-                Ret::U32(unsafe { eglMakeCurrent(display, draw, read, context) })
++                let (display_handle, draw_handle, read_handle, context_handle) = (a.u32(), a.u32(), a.u32(), a.u32());
++                let done = unsafe { eglMakeCurrent(host(display_handle), host(draw_handle), host(read_handle), host(context_handle)) };
++                if done != 0 {
++                    crate::soc_surface_cache::on_make_current(display_handle, draw_handle, read_handle);
++                }
++                Ret::U32(done)
+             }),
+             "eglGetCurrentContext" => handler!(|uc, a| Ret::U32(guest(unsafe { eglGetCurrentContext() }))),
+             "eglGetCurrentSurface" => handler!(|uc, a| Ret::U32(guest(unsafe { eglGetCurrentSurface(a.i32()) }))),
+@@ -531,6 +567,7 @@ mod host {
+             }
+             "ANativeWindow_setBuffersGeometry" => handler!(|uc, a| {
+                 let (window, width, height, format) = (host(a.u32()), a.i32(), a.i32(), a.i32());
++                crate::soc_surface_cache::invalidate_all();
+                 Ret::U32(unsafe { ANativeWindow_setBuffersGeometry(window, width, height, format) } as u32)
+             }),
+             "ALooper_forThread" => handler!(|uc, a| Ret::U32(guest(unsafe { ALooper_forThread() }))),
+diff --git a/src/imports/libc_calls.rs b/src/imports/libc_calls.rs
+index bc26be0..08ab7c4 100644
+--- a/src/imports/libc_calls.rs
++++ b/src/imports/libc_calls.rs
+@@ -1905,6 +1905,9 @@ pub fn handler(name: &str) -> Option<Handler> {
+         }),
+         // clock_t is 32 bits; CLOCKS_PER_SEC is a million.
+         "clock" => handler!(|uc, a| {
++            if let Some(wall) = crate::soc_pacing::override_clock(uc.reg(14)) {
++                return Ret::U32(wall);
++            }
+             let mut used: libc::timespec = unsafe { std::mem::zeroed() };
+             unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut used) };
+             Ret::U32((used.tv_sec as u64 * 1_000_000 + used.tv_nsec as u64 / 1000) as u32)
+diff --git a/src/lib.rs b/src/lib.rs
+index af3625d..abc9ea7 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -22,6 +22,8 @@ pub mod monster_life_store;
+ pub mod rtk_textures;
+ pub mod rtk_zoom;
+ pub mod runtime;
++pub mod soc_pacing;
++pub mod soc_surface_cache;
+ pub mod texture_pack;
+ pub mod wraps;
+ 
+diff --git a/src/soc_pacing.rs b/src/soc_pacing.rs
+new file mode 100644
+index 0000000..ffb90a9
+--- /dev/null
++++ b/src/soc_pacing.rs
+@@ -0,0 +1,246 @@
++//! Opt-in elapsed wall-clock pacing for Sword of Chaos – Machtklinge 9.0.2
++//! (`com.allstargames.ggplay.wsjjde`).
++//!
++//! `Ogre::Root::renderOneFrame()` paces frames using `Ogre::Timer::getMillisecondsCPU()`,
++//! which calls `clock()` (process CPU time). When `Ogre::Root::sleep()` yields via
++//! `select()`, CPU time stalls while wall time advances, stretching a 60 FPS target
++//! (~16 ms) into ~95 ms (~10.7 FPS).
++//!
++//! When enabled via `debug.arm32bridge.soc.wall_clock=1` (or `ARM32_SOC_WALL_CLOCK=1`),
++//! `clock()` calls originating strictly from `libGame`'s verified `Ogre::Timer`
++//! methods (`reset`, `getMillisecondsCPU`, `getMicrosecondsCPU`) return elapsed
++//! monotonic wall-clock microseconds instead of `CLOCK_PROCESS_CPUTIME_ID`.
++//! All other games, libraries, callers, and the game's 60 FPS target remain untouched.
++
++use std::sync::{Mutex, OnceLock};
++use std::time::Instant;
++
++use crate::runtime::{mem, ArgSource, Args, Ret, Uc};
++use crate::soc_surface_cache::{is_opt_in_enabled, is_target_library, is_target_package, TARGET_PACKAGE};
++
++pub const PROPERTY: &str = "debug.arm32bridge.soc.wall_clock";
++pub const ENV_VAR: &str = "ARM32_SOC_WALL_CLOCK";
++
++/// Independent opt-in FPS target override (`debug.arm32bridge.soc.target_fps=60` or `120`).
++pub const TARGET_FPS_PROPERTY: &str = "debug.arm32bridge.soc.target_fps";
++pub const TARGET_FPS_ENV_VAR: &str = "ARM32_SOC_TARGET_FPS";
++
++/// Verified in Sword of Chaos 9.0.2 `libGame-arm32.so` (`_ZN4Ogre4RootC2ERKSsS2_S2_`
++/// stores `0x3c` at `[this + 0xbc]`, and `_ZN4Ogre4Root14renderOneFrameEv` reads it).
++pub const ROOT_SLEEP_SYMBOL: &str = "_ZN4Ogre4Root5sleepEm";
++pub const ROOT_FRAME_RATE_OFFSET: u32 = 0xbc;
++/// Expected Thumb-2 prologue of `Ogre::Root::sleep(unsigned long)`:
++/// `movw r3, #0x4dd3; movt r3, #0x1062`.
++pub const ROOT_SLEEP_PROLOGUE: [u16; 4] = [0xf644, 0x53d3, 0xf2c1, 0x0362];
++const MIN_TARGET_FPS: u32 = 15;
++const MAX_TARGET_FPS: u32 = 240;
++
++/// Dynamic symbols in `libGame` whose `clock()` calls participate in OGRE's CPU timer.
++pub const TIMER_SYMBOLS: &[&str] = &[
++    "_ZN4Ogre5Timer5resetEv",
++    "_ZN4Ogre5Timer18getMillisecondsCPUEv",
++    "_ZN4Ogre5Timer18getMicrosecondsCPUEv",
++];
++
++#[derive(Default)]
++pub struct TimerClockScope {
++    ranges: Vec<(u32, u32)>,
++}
++
++impl TimerClockScope {
++    pub fn register_symbol(&mut self, library: &str, symbol: &str, entry: u32, size: u32) -> bool {
++        if !is_target_library(library) || !TIMER_SYMBOLS.contains(&symbol) || size == 0 {
++            return false;
++        }
++        let start = entry & !1;
++        let end = start.saturating_add(size);
++        if !self.ranges.contains(&(start, end)) {
++            self.ranges.push((start, end));
++        }
++        true
++    }
++
++    pub fn matches_caller(&self, caller: u32) -> bool {
++        let addr = caller & !1;
++        self.ranges.iter().any(|&(start, end)| addr >= start && addr < end)
++    }
++
++    pub fn is_ready(&self) -> bool {
++        !self.ranges.is_empty()
++    }
++}
++
++fn current_process_is_target() -> bool {
++    static IS_TARGET: OnceLock<bool> = OnceLock::new();
++    *IS_TARGET.get_or_init(|| {
++        std::fs::read("/proc/self/cmdline").map(|bytes| is_target_package(&bytes)).unwrap_or(false)
++    })
++}
++
++pub fn wall_clock_enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        if !current_process_is_target() {
++            return false;
++        }
++        let setting = std::env::var(ENV_VAR).ok().or_else(|| crate::dynarec::property(PROPERTY));
++        let on = is_opt_in_enabled(setting.as_deref());
++        if on {
++            crate::log::line(&format!("[soc-pacing] wall-clock Ogre::Timer enabled for {TARGET_PACKAGE}"));
++        }
++        on
++    })
++}
++
++static SCOPE: OnceLock<Mutex<TimerClockScope>> = OnceLock::new();
++
++fn scope() -> &'static Mutex<TimerClockScope> {
++    SCOPE.get_or_init(|| Mutex::new(TimerClockScope::default()))
++}
++
++fn lock_scope() -> std::sync::MutexGuard<'static, TimerClockScope> {
++    scope().lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// Registers an `Ogre::Timer` symbol range from `libGame`'s dynamic symbol table.
++pub fn register_symbol(library: &str, symbol: &str, entry: u32, size: u32) {
++    if !current_process_is_target() {
++        return;
++    }
++    if lock_scope().register_symbol(library, symbol, entry, size) && wall_clock_enabled() {
++        let start = entry & !1;
++        crate::log::line(&format!(
++            "[soc-pacing] hooked clock() scope for {symbol} ({library}) at {start:#010x}..{:#010x}",
++            start.saturating_add(size)
++        ));
++    }
++}
++
++/// Returns monotonic wall-clock microseconds (matching `CLOCKS_PER_SEC = 1_000_000`)
++/// when `wall_clock_enabled()` is on and `caller` is inside one of `libGame`'s
++/// verified `Ogre::Timer` methods. Otherwise returns `None` to fall back to `clock()`.
++pub fn override_clock(caller: u32) -> Option<u32> {
++    if !wall_clock_enabled() {
++        return None;
++    }
++    if !lock_scope().matches_caller(caller) {
++        return None;
++    }
++    static EPOCH: OnceLock<Instant> = OnceLock::new();
++    let origin = *EPOCH.get_or_init(Instant::now);
++    Some(origin.elapsed().as_micros() as u32)
++}
++
++/// Parses an optional FPS target (`15..=240`). Returns `None` when unset, `"0"`, or invalid.
++pub fn parse_target_fps(value: Option<&str>) -> Option<u32> {
++    let fps: u32 = value?.trim().parse().ok()?;
++    (MIN_TARGET_FPS..=MAX_TARGET_FPS).contains(&fps).then_some(fps)
++}
++
++/// Configured FPS target for Sword of Chaos (`debug.arm32bridge.soc.target_fps`), if opted in.
++pub fn target_fps() -> Option<u32> {
++    static TARGET: OnceLock<Option<u32>> = OnceLock::new();
++    *TARGET.get_or_init(|| {
++        if !current_process_is_target() {
++            return None;
++        }
++        let setting = std::env::var(TARGET_FPS_ENV_VAR).ok().or_else(|| crate::dynarec::property(TARGET_FPS_PROPERTY));
++        let fps = parse_target_fps(setting.as_deref());
++        if let Some(fps) = fps {
++            crate::log::line(&format!("[soc-pacing] target_fps={fps} enabled for {TARGET_PACKAGE}"));
++        }
++        fps
++    })
++}
++
++/// Whether `Ogre::Root::sleep` at `entry` matches Sword of Chaos 9.0.2's verified
++/// Thumb-2 prologue and has `soc.target_fps` enabled.
++pub fn should_wrap_root_sleep(library: &str, entry: u32) -> bool {
++    if !current_process_is_target() || !is_target_library(library) || target_fps().is_none() {
++        return false;
++    }
++    if entry & 1 == 0 {
++        return false;
++    }
++    let addr = entry & !1;
++    let memory = mem();
++    let prologue = [
++        memory.read_u16(addr),
++        memory.read_u16(addr + 2),
++        memory.read_u16(addr + 4),
++        memory.read_u16(addr + 6),
++    ];
++    if prologue != ROOT_SLEEP_PROLOGUE {
++        crate::log::line(&format!(
++            "[soc-pacing] skipping {ROOT_SLEEP_SYMBOL} wrap: prologue mismatch ({prologue:04x?})"
++        ));
++        return false;
++    }
++    true
++}
++
++/// Stand-in for `Ogre::Root::sleep(Ogre::Root* this, unsigned long ms)`:
++/// updates `this->mFrameRate` (`[this + 0xbc]`) to the requested target FPS
++/// whenever the game has set a different sane value, then runs the original.
++pub fn root_sleep(uc: &mut Uc, args: &mut Args) -> Ret {
++    let (root, ms) = (args.u32(), args.u32());
++    if let Some(fps) = target_fps() {
++        if root != 0 {
++            let memory = mem();
++            let current = memory.read_u32(root + ROOT_FRAME_RATE_OFFSET);
++            if (1..=MAX_TARGET_FPS).contains(&current) && current != fps {
++                memory.write_u32(root + ROOT_FRAME_RATE_OFFSET, fps);
++                crate::log::line(&format!("[soc-pacing] Ogre::Root mFrameRate {current} -> {fps}"));
++            }
++        }
++    }
++    let original = crate::wraps::original(ROOT_SLEEP_SYMBOL);
++    if original != 0 {
++        if let Err(why) = crate::runtime::call_guest(uc, original, &[root, ms]) {
++            crate::log::line(&format!("[soc-pacing] {ROOT_SLEEP_SYMBOL}: {why}"));
++        }
++    }
++    Ret::Void
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parses_target_fps_bounds_and_opt_in() {
++        assert_eq!(parse_target_fps(None), None);
++        assert_eq!(parse_target_fps(Some("")), None);
++        assert_eq!(parse_target_fps(Some("0")), None);
++        assert_eq!(parse_target_fps(Some("10")), None);
++        assert_eq!(parse_target_fps(Some("300")), None);
++        assert_eq!(parse_target_fps(Some("abc")), None);
++        assert_eq!(parse_target_fps(Some("60")), Some(60));
++        assert_eq!(parse_target_fps(Some(" 120 \n")), Some(120));
++    }
++
++    #[test]
++    fn registers_only_target_library_and_ogre_timer_symbols() {
++        let mut scope = TimerClockScope::default();
++        assert!(!scope.register_symbol("libOther.so", "_ZN4Ogre5Timer18getMillisecondsCPUEv", 0x1000_0001, 0x38));
++        assert!(!scope.register_symbol("libGame-arm32.so", "_ZN4Ogre4Root14renderOneFrameEv", 0x1000_0001, 0x70));
++        assert!(!scope.register_symbol("libGame-arm32.so", "_ZN4Ogre5Timer18getMillisecondsCPUEv", 0x1000_0001, 0));
++        assert!(!scope.is_ready());
++
++        assert!(scope.register_symbol("libGame-arm32.so", "_ZN4Ogre5Timer5resetEv", 0x104f_9575, 0x18));
++        assert!(scope.register_symbol("libGame-arm32.so", "_ZN4Ogre5Timer18getMillisecondsCPUEv", 0x104f_9601, 0x38));
++        assert!(scope.register_symbol("libGame.so", "_ZN4Ogre5Timer18getMicrosecondsCPUEv", 0x104f_9639, 0x20));
++        assert!(scope.is_ready());
++
++        // Thumb LR (bit 0 set) inside reset / getMillisecondsCPU / getMicrosecondsCPU matches.
++        assert!(scope.matches_caller(0x104f_957d));
++        assert!(scope.matches_caller(0x104f_9609));
++        assert!(scope.matches_caller(0x104f_9641));
++
++        // Callers outside those exact function ranges do not match.
++        assert!(!scope.matches_caller(0x104f_9573));
++        assert!(!scope.matches_caller(0x104f_958d));
++        assert!(!scope.matches_caller(0x104f_9659));
++        assert!(!scope.matches_caller(0x2000_0100));
++    }
++}
+diff --git a/src/soc_surface_cache.rs b/src/soc_surface_cache.rs
+new file mode 100644
+index 0000000..44b20df
+--- /dev/null
++++ b/src/soc_surface_cache.rs
+@@ -0,0 +1,831 @@
++//! Opt-in window-surface dimension cache for Sword of Chaos – Machtklinge 9.0.2
++//! (`com.allstargames.ggplay.wsjjde`).
++//!
++//! OGRE's `OgreBites::OgreAndroidBridge::go()` invokes
++//! `Ogre::AndroidEGLWindow::windowMovedOrResized()` before each frame attempt,
++//! which probes `eglQuerySurface(EGL_WIDTH)` and `eglQuerySurface(EGL_HEIGHT)`.
++//! When enabled via `debug.arm32bridge.soc.surface_cache=1` (or
++//! `ARM32_SOC_SURFACE_CACHE=1`), this module caches coherent `(width, height)`
++//! pairs for active window surfaces queried from `libGame` in that package
++//! only. All other games, libraries, surfaces (e.g. pbuffers), and EGL
++//! attributes pass straight through untouched.
++//!
++//! Freshness is guaranteed by both:
++//! - Immediate invalidation on surface creation/destruction, `eglTerminate`,
++//!   `eglMakeCurrent` unbind or draw-surface change,
++//!   `ANativeWindow_setBuffersGeometry`, and Android lifecycle/window callbacks
++//!   (resize, rotation, pause/resume, content-rect/configuration changes).
++//! - A bounded 250 ms refresh interval as a safety net for surface changes
++//!   that bypass native hooks (for example, Java-side `SurfaceView` resizes).
++
++use std::collections::HashMap;
++use std::path::Path;
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++pub const TARGET_PACKAGE: &str = "com.allstargames.ggplay.wsjjde";
++pub const PROPERTY: &str = "debug.arm32bridge.soc.surface_cache";
++pub const ENV_VAR: &str = "ARM32_SOC_SURFACE_CACHE";
++
++pub const EGL_HEIGHT: i32 = 0x3056;
++pub const EGL_WIDTH: i32 = 0x3057;
++
++/// Maximum age of a cached `(width, height)` pair before re-querying host EGL.
++pub const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
++
++/// Periodic summary interval when active or when `debug.arm32bridge.stats=1`.
++const STATS_LOG_INTERVAL: Duration = Duration::from_secs(2);
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum DimensionAttr {
++    Width,
++    Height,
++}
++
++impl DimensionAttr {
++    pub fn from_egl(attribute: i32) -> Option<Self> {
++        match attribute {
++            EGL_WIDTH => Some(Self::Width),
++            EGL_HEIGHT => Some(Self::Height),
++            _ => None,
++        }
++    }
++
++    pub fn egl_code(self) -> i32 {
++        match self {
++            Self::Width => EGL_WIDTH,
++            Self::Height => EGL_HEIGHT,
++        }
++    }
++
++    pub fn companion(self) -> Self {
++        match self {
++            Self::Width => Self::Height,
++            Self::Height => Self::Width,
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct CachedDimensions {
++    width: i32,
++    height: i32,
++    fetched_at: Instant,
++}
++
++impl CachedDimensions {
++    fn get(self, attr: DimensionAttr) -> i32 {
++        match attr {
++            DimensionAttr::Width => self.width,
++            DimensionAttr::Height => self.height,
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Stats {
++    pub host_queries: u64,
++    pub cache_hits: u64,
++    pub invalidations: u64,
++    pub ttl_refreshes: u64,
++}
++
++/// Core state machine, kept platform-independent for deterministic unit tests.
++pub struct SurfaceDimensionCache {
++    lib_ranges: Vec<(u32, u32)>,
++    surfaces: HashMap<(u32, u32), Option<CachedDimensions>>,
++    current_draw: HashMap<u32, u32>,
++    generation: u64,
++    refresh_interval: Duration,
++    stats: Stats,
++    last_log: Option<Instant>,
++}
++
++impl SurfaceDimensionCache {
++    pub fn new(refresh_interval: Duration) -> Self {
++        Self {
++            lib_ranges: Vec::new(),
++            surfaces: HashMap::new(),
++            current_draw: HashMap::new(),
++            generation: 0,
++            refresh_interval,
++            stats: Stats::default(),
++            last_log: None,
++        }
++    }
++
++    pub fn register_library(&mut self, name: &str, base: u32, size: u32) -> bool {
++        if !is_target_library(name) || size == 0 {
++            return false;
++        }
++        let end = base.saturating_add(size);
++        if !self.lib_ranges.contains(&(base, end)) {
++            self.lib_ranges.push((base, end));
++        }
++        true
++    }
++
++    pub fn is_caller_in_target_library(&self, caller: u32) -> bool {
++        let addr = caller & !1;
++        self.lib_ranges.iter().any(|&(start, end)| addr >= start && addr < end)
++    }
++
++    pub fn on_window_surface_created(&mut self, display: u32, surface: u32) {
++        if display == 0 || surface == 0 {
++            return;
++        }
++        // Replacing any prior entry also protects against host pointer/handle reuse.
++        let had_cached = self.surfaces.insert((display, surface), None).flatten().is_some();
++        self.generation = self.generation.wrapping_add(1);
++        if had_cached {
++            self.stats.invalidations += 1;
++        }
++    }
++
++    pub fn on_surface_destroyed(&mut self, display: u32, surface: u32) {
++        if let Some(prev) = self.surfaces.remove(&(display, surface)) {
++            self.generation = self.generation.wrapping_add(1);
++            if prev.is_some() {
++                self.stats.invalidations += 1;
++            }
++        }
++        if self.current_draw.get(&display).copied() == Some(surface) {
++            self.current_draw.remove(&display);
++        }
++    }
++
++    pub fn on_display_terminated(&mut self, display: u32) {
++        let mut invalidated = false;
++        self.surfaces.retain(|&(d, _), cached| {
++            if d == display {
++                if cached.is_some() {
++                    invalidated = true;
++                }
++                false
++            } else {
++                true
++            }
++        });
++        self.current_draw.remove(&display);
++        self.generation = self.generation.wrapping_add(1);
++        if invalidated {
++            self.stats.invalidations += 1;
++        }
++    }
++
++    pub fn on_make_current(&mut self, display: u32, draw: u32, read: u32) {
++        let prev = self.current_draw.get(&display).copied();
++        if draw == 0 || read == 0 {
++            self.current_draw.remove(&display);
++            self.invalidate_display(display);
++            return;
++        }
++        self.current_draw.insert(display, draw);
++        if prev != Some(draw) {
++            self.invalidate_display(display);
++        }
++    }
++
++    pub fn invalidate_display(&mut self, display: u32) {
++        let mut any = false;
++        for (&(d, _), cached) in self.surfaces.iter_mut() {
++            if d == display && cached.take().is_some() {
++                any = true;
++            }
++        }
++        self.generation = self.generation.wrapping_add(1);
++        if any {
++            self.stats.invalidations += 1;
++        }
++    }
++
++    pub fn invalidate_all(&mut self) {
++        let mut any = false;
++        for cached in self.surfaces.values_mut() {
++            if cached.take().is_some() {
++                any = true;
++            }
++        }
++        self.generation = self.generation.wrapping_add(1);
++        if any {
++            self.stats.invalidations += 1;
++        }
++    }
++
++    pub fn stats(&self) -> Stats {
++        self.stats
++    }
++
++    /// Checks whether a query is eligible and, if caching is enabled, whether
++    /// it can be answered from cache without calling host EGL.
++    fn prepare_lookup(
++        &mut self,
++        display: u32,
++        surface: u32,
++        attr: DimensionAttr,
++        caller: u32,
++        cache_enabled: bool,
++        now: Instant,
++    ) -> LookupPlan {
++        if !self.is_caller_in_target_library(caller) {
++            return LookupPlan::Bypass;
++        }
++        let Some(slot) = self.surfaces.get(&(display, surface)) else {
++            return LookupPlan::Bypass;
++        };
++        if !cache_enabled {
++            return LookupPlan::MeasureOnly;
++        }
++        match *slot {
++            Some(cached) if now.saturating_duration_since(cached.fetched_at) < self.refresh_interval => {
++                self.stats.cache_hits += 1;
++                LookupPlan::Hit(cached.get(attr))
++            }
++            Some(_) => LookupPlan::Refresh { generation: self.generation, expired: true },
++            None => LookupPlan::Refresh { generation: self.generation, expired: false },
++        }
++    }
++
++    fn finish_measure_only(&mut self, display: u32, surface: u32, ok: bool) {
++        self.stats.host_queries += 1;
++        if !ok {
++            if let Some(slot) = self.surfaces.get_mut(&(display, surface)) {
++                *slot = None;
++            }
++        }
++    }
++
++    fn finish_refresh(
++        &mut self,
++        display: u32,
++        surface: u32,
++        generation: u64,
++        expired: bool,
++        queries_made: u64,
++        pair: Option<(i32, i32)>,
++        now: Instant,
++    ) {
++        self.stats.host_queries += queries_made;
++        if expired {
++            self.stats.ttl_refreshes += 1;
++        }
++        let Some(slot) = self.surfaces.get_mut(&(display, surface)) else {
++            return;
++        };
++        match pair {
++            Some((width, height)) if width > 0 && height > 0 && self.generation == generation => {
++                *slot = Some(CachedDimensions { width, height, fetched_at: now });
++            }
++            _ => {
++                if self.generation == generation {
++                    *slot = None;
++                }
++            }
++        }
++    }
++
++    fn take_periodic_summary(&mut self, cache_enabled: bool, now: Instant) -> Option<String> {
++        let should_log = match self.last_log {
++            None => {
++                self.last_log = Some(now);
++                false
++            }
++            Some(last) => now.saturating_duration_since(last) >= STATS_LOG_INTERVAL,
++        };
++        if !should_log {
++            return None;
++        }
++        self.last_log = Some(now);
++        Some(format!(
++            "[soc-surface-cache] enabled={} host_queries={} cache_hits={} ttl_refreshes={} invalidations={}",
++            cache_enabled,
++            self.stats.host_queries,
++            self.stats.cache_hits,
++            self.stats.ttl_refreshes,
++            self.stats.invalidations,
++        ))
++    }
++
++    /// Synchronous helper for deterministic unit tests.
++    #[cfg(test)]
++    fn query_with_host(
++        &mut self,
++        display: u32,
++        surface: u32,
++        attribute: i32,
++        caller: u32,
++        cache_enabled: bool,
++        now: Instant,
++        mut host_query: impl FnMut(i32) -> Option<i32>,
++    ) -> Option<Option<i32>> {
++        let attr = DimensionAttr::from_egl(attribute)?;
++        match self.prepare_lookup(display, surface, attr, caller, cache_enabled, now) {
++            LookupPlan::Bypass => None,
++            LookupPlan::Hit(value) => Some(Some(value)),
++            LookupPlan::MeasureOnly => {
++                let value = host_query(attribute);
++                self.finish_measure_only(display, surface, value.is_some());
++                Some(value)
++            }
++            LookupPlan::Refresh { generation, expired } => {
++                let Some(primary) = host_query(attribute) else {
++                    self.finish_refresh(display, surface, generation, expired, 1, None, now);
++                    return Some(None);
++                };
++                let companion_attr = attr.companion();
++                let pair = host_query(companion_attr.egl_code()).map(|other| match attr {
++                    DimensionAttr::Width => (primary, other),
++                    DimensionAttr::Height => (other, primary),
++                });
++                self.finish_refresh(display, surface, generation, expired, 2, pair, now);
++                Some(Some(primary))
++            }
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum LookupPlan {
++    Bypass,
++    MeasureOnly,
++    Hit(i32),
++    Refresh { generation: u64, expired: bool },
++}
++
++/// Exact match on `libGame.so` or `libGame-arm32.so` (after stripping any path).
++pub fn is_target_library(name: &str) -> bool {
++    let file = Path::new(name).file_name().and_then(|s| s.to_str()).unwrap_or(name);
++    file == "libGame.so" || file == "libGame-arm32.so"
++}
++
++/// Exact match on the first NUL-terminated argv[0] entry from `/proc/self/cmdline`.
++pub fn is_target_package(cmdline: &[u8]) -> bool {
++    let first = cmdline.split(|&b| b == 0).next().unwrap_or(&[]);
++    first == TARGET_PACKAGE.as_bytes()
++}
++
++/// Strictly opt-in: only `"1"` enables the cache.
++pub fn is_opt_in_enabled(value: Option<&str>) -> bool {
++    value.map(str::trim) == Some("1")
++}
++
++fn current_process_is_target() -> bool {
++    static IS_TARGET: OnceLock<bool> = OnceLock::new();
++    *IS_TARGET.get_or_init(|| {
++        std::fs::read("/proc/self/cmdline").map(|bytes| is_target_package(&bytes)).unwrap_or(false)
++    })
++}
++
++pub fn enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        if !current_process_is_target() {
++            return false;
++        }
++        let setting = std::env::var(ENV_VAR).ok().or_else(|| crate::dynarec::property(PROPERTY));
++        let on = is_opt_in_enabled(setting.as_deref());
++        if on {
++            crate::log::line(&format!(
++                "[soc-surface-cache] enabled for {TARGET_PACKAGE} (refresh={} ms)",
++                REFRESH_INTERVAL.as_millis()
++            ));
++        }
++        on
++    })
++}
++
++fn active_for_cache_or_stats() -> Option<bool> {
++    if !current_process_is_target() {
++        return None;
++    }
++    let cache_on = enabled();
++    if cache_on || crate::runtime::stats_enabled() {
++        Some(cache_on)
++    } else {
++        None
++    }
++}
++
++static CACHE: OnceLock<Mutex<SurfaceDimensionCache>> = OnceLock::new();
++
++fn cache() -> &'static Mutex<SurfaceDimensionCache> {
++    CACHE.get_or_init(|| Mutex::new(SurfaceDimensionCache::new(REFRESH_INTERVAL)))
++}
++
++fn lock_cache() -> std::sync::MutexGuard<'static, SurfaceDimensionCache> {
++    cache().lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// Records `libGame`'s loaded guest address range when running Sword of Chaos.
++pub fn register_library(name: &str, base: u32, size: u32) {
++    if !current_process_is_target() {
++        return;
++    }
++    if lock_cache().register_library(name, base, size) && active_for_cache_or_stats().is_some() {
++        crate::log::line(&format!(
++            "[soc-surface-cache] tracking {name} at {base:#010x}..{:#010x}",
++            base.saturating_add(size)
++        ));
++    }
++}
++
++pub fn on_window_surface_created(display: u32, surface: u32) {
++    if !current_process_is_target() {
++        return;
++    }
++    lock_cache().on_window_surface_created(display, surface);
++}
++
++pub fn on_surface_destroyed(display: u32, surface: u32) {
++    if !current_process_is_target() {
++        return;
++    }
++    lock_cache().on_surface_destroyed(display, surface);
++}
++
++pub fn on_display_terminated(display: u32) {
++    if !current_process_is_target() {
++        return;
++    }
++    lock_cache().on_display_terminated(display);
++}
++
++pub fn on_make_current(display: u32, draw: u32, read: u32) {
++    if !current_process_is_target() {
++        return;
++    }
++    lock_cache().on_make_current(display, draw, read);
++}
++
++pub fn invalidate_all() {
++    if !current_process_is_target() {
++        return;
++    }
++    lock_cache().invalidate_all();
++}
++
++/// Intercepts `eglQuerySurface` for Sword of Chaos window-surface `EGL_WIDTH`
++/// and `EGL_HEIGHT` probes originating from `libGame`.
++///
++/// Returns `None` when the call should bypass this module completely (other
++/// games, other libraries, non-window surfaces, other attributes, null output
++/// pointer, or opt-in disabled without stats).
++/// Returns `Some(Some(value))` on `EGL_TRUE` with the dimension value, or
++/// `Some(None)` on `EGL_FALSE`.
++pub fn query_surface(
++    display: u32,
++    surface: u32,
++    attribute: i32,
++    caller: u32,
++    mut host_query: impl FnMut(i32) -> Option<i32>,
++) -> Option<Option<i32>> {
++    let cache_enabled = active_for_cache_or_stats()?;
++    let attr = DimensionAttr::from_egl(attribute)?;
++    let now = Instant::now();
++
++    let (plan, summary) = {
++        let mut state = lock_cache();
++        let plan = state.prepare_lookup(display, surface, attr, caller, cache_enabled, now);
++        let summary = if matches!(plan, LookupPlan::Hit(_)) {
++            state.take_periodic_summary(cache_enabled, now)
++        } else {
++            None
++        };
++        (plan, summary)
++    };
++    if let Some(line) = summary {
++        crate::log::line(&line);
++    }
++
++    match plan {
++        LookupPlan::Bypass => None,
++        LookupPlan::Hit(value) => Some(Some(value)),
++        LookupPlan::MeasureOnly => {
++            let value = host_query(attribute);
++            let summary = {
++                let mut state = lock_cache();
++                state.finish_measure_only(display, surface, value.is_some());
++                state.take_periodic_summary(false, now)
++            };
++            if let Some(line) = summary {
++                crate::log::line(&line);
++            }
++            Some(value)
++        }
++        LookupPlan::Refresh { generation, expired } => {
++            // Query the requested attribute first so host EGL error state is
++            // preserved verbatim if the call fails.
++            let Some(primary) = host_query(attribute) else {
++                let summary = {
++                    let mut state = lock_cache();
++                    state.finish_refresh(display, surface, generation, expired, 1, None, now);
++                    state.take_periodic_summary(true, now)
++                };
++                if let Some(line) = summary {
++                    crate::log::line(&line);
++                }
++                return Some(None);
++            };
++            let companion = host_query(attr.companion().egl_code());
++            let pair = companion.map(|other| match attr {
++                DimensionAttr::Width => (primary, other),
++                DimensionAttr::Height => (other, primary),
++            });
++            let summary = {
++                let mut state = lock_cache();
++                state.finish_refresh(display, surface, generation, expired, 2, pair, now);
++                state.take_periodic_summary(true, now)
++            };
++            if let Some(line) = summary {
++                crate::log::line(&line);
++            }
++            Some(Some(primary))
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const LIB_BASE: u32 = 0x1000_0000;
++    const LIB_SIZE: u32 = 0x0080_0000;
++    const CALLER_IN_GAME: u32 = 0x1012_3456;
++    const CALLER_THUMB_IN_GAME: u32 = 0x1012_3457;
++    const CALLER_OTHER_LIB: u32 = 0x2000_1000;
++    const DISPLAY: u32 = 0xDD00_0004;
++    const SURFACE_A: u32 = 0xDD00_0008;
++    const SURFACE_B: u32 = 0xDD00_000C;
++    const PBUFFER: u32 = 0xDD00_0010;
++    const EGL_CONFIG_ID: i32 = 0x3028;
++
++    fn make_cache() -> SurfaceDimensionCache {
++        let mut cache = SurfaceDimensionCache::new(REFRESH_INTERVAL);
++        assert!(cache.register_library("libGame-arm32.so", LIB_BASE, LIB_SIZE));
++        cache.on_window_surface_created(DISPLAY, SURFACE_A);
++        cache
++    }
++
++    #[test]
++    fn scoping_matches_only_target_package_library_and_opt_in() {
++        assert!(is_target_package(b"com.allstargames.ggplay.wsjjde\0"));
++        assert!(is_target_package(b"com.allstargames.ggplay.wsjjde\0--extra\0"));
++        assert!(!is_target_package(b"com.allstargames.ggplay.wsjjde.beta\0"));
++        assert!(!is_target_package(b"com.other.game\0"));
++        assert!(!is_target_package(b""));
++
++        assert!(is_target_library("libGame.so"));
++        assert!(is_target_library("libGame-arm32.so"));
++        assert!(is_target_library("/data/app/x/lib/arm64/libGame-arm32.so"));
++        assert!(!is_target_library("libGameExtra.so"));
++        assert!(!is_target_library("libMonsterLife.so"));
++
++        assert!(is_opt_in_enabled(Some("1")));
++        assert!(is_opt_in_enabled(Some(" 1 \n")));
++        assert!(!is_opt_in_enabled(None));
++        assert!(!is_opt_in_enabled(Some("")));
++        assert!(!is_opt_in_enabled(Some("0")));
++        assert!(!is_opt_in_enabled(Some("true")));
++    }
++
++    #[test]
++    fn bypasses_other_callers_surfaces_and_attributes() {
++        let mut cache = make_cache();
++        let t0 = Instant::now();
++        let mut host_calls = 0;
++
++        // Caller outside libGame bypasses.
++        assert_eq!(
++            cache.query_with_host(DISPLAY, SURFACE_A, EGL_WIDTH, CALLER_OTHER_LIB, true, t0, |_| {
++                host_calls += 1;
++                Some(2670)
++            }),
++            None
++        );
++        // Untracked surface (e.g. pbuffer) bypasses.
++        assert_eq!(
++            cache.query_with_host(DISPLAY, PBUFFER, EGL_WIDTH, CALLER_IN_GAME, true, t0, |_| {
++                host_calls += 1;
++                Some(256)
++            }),
++            None
++        );
++        // Non-width/height attribute bypasses.
++        assert_eq!(
++            cache.query_with_host(DISPLAY, SURFACE_A, EGL_CONFIG_ID, CALLER_IN_GAME, true, t0, |_| {
++                host_calls += 1;
++                Some(7)
++            }),
++            None
++        );
++        assert_eq!(host_calls, 0);
++    }
++
++    #[test]
++    fn first_query_fetches_real_coherent_pair_and_caches_until_ttl() {
++        let mut cache = make_cache();
++        let t0 = Instant::now();
++        let mut host_calls = Vec::new();
++        let mut dims = (2670, 1200);
++
++        let query = |cache: &mut SurfaceDimensionCache,
++                     attr: i32,
++                     caller: u32,
++                     t: Instant,
++                     dims: (i32, i32),
++                     host_calls: &mut Vec<i32>| {
++            cache.query_with_host(DISPLAY, SURFACE_A, attr, caller, true, t, |a| {
++                host_calls.push(a);
++                match a {
++                    EGL_WIDTH => Some(dims.0),
++                    EGL_HEIGHT => Some(dims.1),
++                    _ => None,
++                }
++            })
++        };
++
++        // First query (width) fetches both width and height coherently.
++        assert_eq!(query(&mut cache, EGL_WIDTH, CALLER_IN_GAME, t0, dims, &mut host_calls), Some(Some(2670)));
++        assert_eq!(host_calls, vec![EGL_WIDTH, EGL_HEIGHT]);
++
++        // Immediate height query (including Thumb LR bit set) hits cache.
++        let t1 = t0 + Duration::from_millis(10);
++        assert_eq!(query(&mut cache, EGL_HEIGHT, CALLER_THUMB_IN_GAME, t1, dims, &mut host_calls), Some(Some(1200)));
++        assert_eq!(host_calls.len(), 2);
++
++        // Even if underlying dimensions change before TTL, cached pair stays coherent until refresh/invalidation.
++        dims = (1200, 2670);
++        let t2 = t0 + Duration::from_millis(249);
++        assert_eq!(query(&mut cache, EGL_WIDTH, CALLER_IN_GAME, t2, dims, &mut host_calls), Some(Some(2670)));
++        assert_eq!(query(&mut cache, EGL_HEIGHT, CALLER_IN_GAME, t2, dims, &mut host_calls), Some(Some(1200)));
++        assert_eq!(host_calls.len(), 2);
++
++        // At TTL boundary, both dimensions refresh together cleanly.
++        let t3 = t0 + REFRESH_INTERVAL;
++        assert_eq!(query(&mut cache, EGL_HEIGHT, CALLER_IN_GAME, t3, dims, &mut host_calls), Some(Some(2670)));
++        assert_eq!(host_calls, vec![EGL_WIDTH, EGL_HEIGHT, EGL_HEIGHT, EGL_WIDTH]);
++        assert_eq!(query(&mut cache, EGL_WIDTH, CALLER_IN_GAME, t3, dims, &mut host_calls), Some(Some(1200)));
++        assert_eq!(host_calls.len(), 4);
++
++        let stats = cache.stats();
++        assert_eq!(stats.host_queries, 4);
++        assert_eq!(stats.cache_hits, 4);
++        assert_eq!(stats.ttl_refreshes, 1);
++    }
++
++    #[test]
++    fn concurrent_invalidation_during_refresh_prevents_storing_stale_pair() {
++        let mut cache = make_cache();
++        let t0 = Instant::now();
++        let plan = cache.prepare_lookup(DISPLAY, SURFACE_A, DimensionAttr::Width, CALLER_IN_GAME, true, t0);
++        let LookupPlan::Refresh { generation, expired } = plan else {
++            panic!("expected refresh on first lookup, got {plan:?}");
++        };
++        assert!(!expired);
++
++        // Simulate a resize/lifecycle invalidation arriving while host EGL was queried.
++        cache.invalidate_all();
++        cache.finish_refresh(DISPLAY, SURFACE_A, generation, expired, 2, Some((2670, 1200)), t0);
++
++        // Cache must remain empty so the next query fetches the post-invalidation dimensions.
++        let next = cache.prepare_lookup(DISPLAY, SURFACE_A, DimensionAttr::Width, CALLER_IN_GAME, true, t0);
++        assert!(matches!(next, LookupPlan::Refresh { expired: false, .. }));
++    }
++
++    #[test]
++    fn invalidation_covers_lifecycle_surface_recreation_and_make_current() {
++        let mut cache = make_cache();
++        let t0 = Instant::now();
++        let mut dims = (2670, 1200);
++        let mut calls = 0;
++
++        let fetch = |cache: &mut SurfaceDimensionCache, surface: u32, attr: i32, t: Instant, dims: (i32, i32), calls: &mut usize| {
++            cache.query_with_host(DISPLAY, surface, attr, CALLER_IN_GAME, true, t, |a| {
++                *calls += 1;
++                match a {
++                    EGL_WIDTH => Some(dims.0),
++                    EGL_HEIGHT => Some(dims.1),
++                    _ => None,
++                }
++            })
++        };
++
++        // Populate cache.
++        assert_eq!(fetch(&mut cache, SURFACE_A, EGL_WIDTH, t0, dims, &mut calls), Some(Some(2670)));
++        assert_eq!(calls, 2);
++
++        // Lifecycle invalidation (resize/rotation/pause/resume/setBuffersGeometry).
++        dims = (2400, 1080);
++        cache.invalidate_all();
++        assert_eq!(fetch(&mut cache, SURFACE_A, EGL_WIDTH, t0, dims, &mut calls), Some(Some(2400)));
++        assert_eq!(fetch(&mut cache, SURFACE_A, EGL_HEIGHT, t0, dims, &mut calls), Some(Some(1080)));
++        assert_eq!(calls, 4);
++
++        // Redundant eglMakeCurrent with the same draw surface does NOT thrash after initial bind.
++        cache.on_make_current(DISPLAY, SURFACE_A, SURFACE_A);
++        assert_eq!(fetch(&mut cache, SURFACE_A, EGL_WIDTH, t0, dims, &mut calls), Some(Some(2400)));
++        assert_eq!(calls, 6);
++        cache.on_make_current(DISPLAY, SURFACE_A, SURFACE_A);
++        assert_eq!(fetch(&mut cache, SURFACE_A, EGL_WIDTH, t0, dims, &mut calls), Some(Some(2400)));
++        assert_eq!(calls, 6);
++
++        // Unbinding (pause) invalidates.
++        dims = (1080, 2400);
++        cache.on_make_current(DISPLAY, 0, 0);
++        assert_eq!(fetch(&mut cache, SURFACE_A, EGL_WIDTH, t0, dims, &mut calls), Some(Some(1080)));
++        assert_eq!(calls, 8);
++
++        // Switching to a new surface invalidates.
++        cache.on_window_surface_created(DISPLAY, SURFACE_B);
++        cache.on_make_current(DISPLAY, SURFACE_B, SURFACE_B);
++        assert_eq!(fetch(&mut cache, SURFACE_B, EGL_HEIGHT, t0, (1920, 1080), &mut calls), Some(Some(1080)));
++        assert_eq!(calls, 10);
++
++        // Surface recreation reusing the exact same handle invalidates stale dimensions.
++        cache.on_window_surface_created(DISPLAY, SURFACE_B);
++        assert_eq!(fetch(&mut cache, SURFACE_B, EGL_WIDTH, t0, (2670, 1200), &mut calls), Some(Some(2670)));
++        assert_eq!(calls, 12);
++
++        // Destroyed surface is no longer tracked and bypasses.
++        cache.on_surface_destroyed(DISPLAY, SURFACE_B);
++        assert_eq!(fetch(&mut cache, SURFACE_B, EGL_WIDTH, t0, (2670, 1200), &mut calls), None);
++        assert_eq!(calls, 12);
++
++        // Display termination drops remaining surfaces for that display.
++        cache.on_display_terminated(DISPLAY);
++        assert_eq!(fetch(&mut cache, SURFACE_A, EGL_WIDTH, t0, (2670, 1200), &mut calls), None);
++    }
++
++    #[test]
++    fn host_errors_and_invalid_dimensions_are_never_cached() {
++        let mut cache = make_cache();
++        let t0 = Instant::now();
++        let mut calls = 0;
++
++        // Primary query fails -> returns EGL_FALSE and does not cache.
++        assert_eq!(
++            cache.query_with_host(DISPLAY, SURFACE_A, EGL_WIDTH, CALLER_IN_GAME, true, t0, |_| {
++                calls += 1;
++                None
++            }),
++            Some(None)
++        );
++        assert_eq!(calls, 1);
++
++        // Companion query fails -> returns real primary value, but does not cache.
++        assert_eq!(
++            cache.query_with_host(DISPLAY, SURFACE_A, EGL_WIDTH, CALLER_IN_GAME, true, t0, |a| {
++                calls += 1;
++                (a == EGL_WIDTH).then_some(2670)
++            }),
++            Some(Some(2670))
++        );
++        assert_eq!(calls, 3);
++
++        // Zero dimension -> returns real primary value, but does not cache.
++        assert_eq!(
++            cache.query_with_host(DISPLAY, SURFACE_A, EGL_WIDTH, CALLER_IN_GAME, true, t0, |a| {
++                calls += 1;
++                match a {
++                    EGL_WIDTH => Some(2670),
++                    EGL_HEIGHT => Some(0),
++                    _ => None,
++                }
++            }),
++            Some(Some(2670))
++        );
++        assert_eq!(calls, 5);
++
++        // Subsequent query still hits host because nothing invalid was cached.
++        assert_eq!(
++            cache.query_with_host(DISPLAY, SURFACE_A, EGL_WIDTH, CALLER_IN_GAME, true, t0, |a| {
++                calls += 1;
++                match a {
++                    EGL_WIDTH => Some(2670),
++                    EGL_HEIGHT => Some(1200),
++                    _ => None,
++                }
++            }),
++            Some(Some(2670))
++        );
++        assert_eq!(calls, 7);
++    }
++
++    #[test]
++    fn measure_only_mode_counts_queries_without_caching() {
++        let mut cache = make_cache();
++        let t0 = Instant::now();
++        let mut host_calls = 0;
++
++        for _ in 0..3 {
++            let res = cache.query_with_host(DISPLAY, SURFACE_A, EGL_WIDTH, CALLER_IN_GAME, false, t0, |_| {
++                host_calls += 1;
++                Some(2670)
++            });
++            assert_eq!(res, Some(Some(2670)));
++        }
++        assert_eq!(host_calls, 3);
++        assert_eq!(cache.stats().host_queries, 3);
++        assert_eq!(cache.stats().cache_hits, 0);
++    }
++}
+diff --git a/src/wraps.rs b/src/wraps.rs
+index 9c20d99..f0b33ae 100644
+--- a/src/wraps.rs
++++ b/src/wraps.rs
+@@ -37,6 +37,8 @@ const WRAPS: &[Wrap] = &[
+     Wrap { symbol: crate::rtk_zoom::SETTERS[3], library: Some(crate::rtk_zoom::LIBRARY), handler: crate::rtk_zoom::set_top_bar },
+     // Rule the Kingdom's pictures, for the 2x picture pack (rtk_textures.rs).
+     Wrap { symbol: crate::rtk_textures::GET_IMAGE_DATA, library: Some(crate::rtk_zoom::LIBRARY), handler: crate::rtk_textures::get_image_data },
++    // Sword of Chaos 9.0.2 opt-in FPS target override (soc_pacing.rs).
++    Wrap { symbol: crate::soc_pacing::ROOT_SLEEP_SYMBOL, library: Some("libGame"), handler: crate::soc_pacing::root_sleep },
+ ];
+ 
+ fn applies(wrap: &Wrap, library: &str, symbol: &str) -> bool {
+@@ -87,6 +89,10 @@ pub fn wrap(library: &str, symbol: &str, entry: u32, size: u32) {
+     if [crate::gameswf_blend::ADVANCE, crate::gameswf_blend::DISPLAY].contains(&symbol) && !crate::gameswf_blend::enabled() {
+         return;
+     }
++    // Sword of Chaos target_fps is opt-in and verifies the package, library, and prologue bytes.
++    if symbol == crate::soc_pacing::ROOT_SLEEP_SYMBOL && !crate::soc_pacing::should_wrap_root_sleep(library, entry) {
++        return;
++    }
+     let stand_in = crate::runtime::stub_for(&format!("{STAND_IN_PREFIX}{symbol}"));
+     let made = if entry & 1 == 1 { wrap_thumb(entry & !1, size, stand_in) } else { wrap_arm(entry, size, stand_in) };
+     match made {
+-- 
+2.56.1
+

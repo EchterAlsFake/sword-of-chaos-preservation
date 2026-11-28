@@ -1,0 +1,151 @@
+From 5f67b7d0613e9f50342dfdacdb42aee94b584116 Mon Sep 17 00:00:00 2001
+From: Johannes Habel <EchterAlsFake@proton.me>
+Date: Sat, 28 Nov 2026 16:08:08 +0100
+Subject: [PATCH] Expose legacy bionic FILE descriptors to ARM32 guests
+
+Older 32-bit bionic headers exposed FILE::_file as a signed short. Sword of Chaos uses that field for raw reads and seeks, so a zero-filled guest FILE redirected OGRE terrain texture reads to standard input.
+
+Initialize the field for standard and host-backed streams, keep it synchronized across freopen, and release the guest handle when a reopen fails. Exercise the legacy ABI with guest stdio regression checks.
+---
+ src/imports/libc_calls.rs | 14 ++++++++---
+ src/imports/mod.rs        | 11 ++++++++-
+ tests/guest/selftest.cpp  | 50 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 71 insertions(+), 4 deletions(-)
+
+diff --git a/src/imports/libc_calls.rs b/src/imports/libc_calls.rs
+index 731126f..bc26be0 100644
+--- a/src/imports/libc_calls.rs
++++ b/src/imports/libc_calls.rs
+@@ -388,11 +388,16 @@ fn register_file(uc: &mut Uc, stream: *mut libc::FILE) -> u32 {
+         sync_errno(uc);
+         return 0;
+     }
+-    let handle = crate::runtime::heap().calloc(1, 84);
+-    shared().state.files.insert(handle, HostFile::Stream(stream as usize));
++    let handle = crate::runtime::heap().calloc(1, super::BIONIC_FILE_SIZE);
++    set_host_stream(handle, stream);
+     handle
+ }
+ 
++fn set_host_stream(file: u32, stream: *mut libc::FILE) {
++    super::write_file_descriptor(mem(), file, unsafe { libc::fileno(stream) });
++    shared().state.files.insert(file, HostFile::Stream(stream as usize));
++}
++
+ fn strtol_32(uc: &Uc, a: &mut Args, signed: bool) -> Ret {
+     let text = a.u32();
+     let end_out = a.u32();
+@@ -1516,9 +1521,12 @@ pub fn handler(name: &str) -> Option<Handler> {
+                 let reopened = unsafe { libc::freopen(host_c(path), host_c(mode), stream as *mut libc::FILE) };
+                 if reopened.is_null() {
+                     sync_errno(uc);
++                    // freopen closes the original stream even on failure.
++                    shared().state.files.remove(&file);
++                    crate::runtime::heap().free(file);
+                     return Ret::U32(0);
+                 }
+-                shared().state.files.insert(file, HostFile::Stream(reopened as usize));
++                set_host_stream(file, reopened);
+                 return Ret::U32(file);
+             }
+             Ret::U32(0)
+diff --git a/src/imports/mod.rs b/src/imports/mod.rs
+index 37a2d4d..de63638 100644
+--- a/src/imports/mod.rs
++++ b/src/imports/mod.rs
+@@ -124,6 +124,13 @@ pub fn phone_handles(name: &str) -> bool {
+ 
+ const BIONIC_FILE_SIZE: u32 = 84;
+ 
++/// Older 32-bit bionic headers exposed FILE::_file as a signed short.
++fn write_file_descriptor(memory: crate::mem::GuestMem, file: u32, descriptor: i32) {
++    const FILE_DESCRIPTOR_OFFSET: u32 = 14;
++    let descriptor = i16::try_from(descriptor).unwrap_or(-1);
++    memory.write_u16(file + FILE_DESCRIPTOR_OFFSET, descriptor as u16);
++}
++
+ /// Whether `data_import` has real data for `name` (not just zero bytes).
+ pub fn known_data_import(name: &str) -> bool {
+     name.starts_with("SL_IID_")
+@@ -149,7 +156,9 @@ pub fn data_import(name: &str) -> u32 {
+         "__sF" => {
+             let base = runtime.misc_alloc(BIONIC_FILE_SIZE * 3, 8);
+             for fd in 0..3 {
+-                runtime.state.files.insert(base + fd * BIONIC_FILE_SIZE, HostFile::Descriptor(fd as i32));
++                let file = base + fd * BIONIC_FILE_SIZE;
++                write_file_descriptor(memory, file, fd as i32);
++                runtime.state.files.insert(file, HostFile::Descriptor(fd as i32));
+             }
+             base
+         }
+diff --git a/tests/guest/selftest.cpp b/tests/guest/selftest.cpp
+index 61444ab..83d3b9e 100644
+--- a/tests/guest/selftest.cpp
++++ b/tests/guest/selftest.cpp
+@@ -83,6 +83,54 @@ static void check(bool ok, const char *what) {
+     if (!ok) failures++;
+ }
+ 
++static int legacy_file_descriptor(FILE *file) {
++    // The old bionic fileno macro read FILE::_file directly.
++    constexpr size_t descriptor_offset = 14;
++    int16_t descriptor;
++    memcpy(&descriptor, reinterpret_cast<const char *>(file) + descriptor_offset, sizeof descriptor);
++    return descriptor;
++}
++
++static bool reads_status_header(FILE *file) {
++    if (!file) return false;
++    int descriptor = legacy_file_descriptor(file);
++    char prefix[5];
++    return descriptor >= 0 && descriptor == fileno(file)
++        && read(descriptor, prefix, sizeof prefix) == sizeof prefix
++        && memcmp(prefix, "Name:", sizeof prefix) == 0
++        && lseek(descriptor, 0, SEEK_SET) == 0;
++}
++
++extern "C" int run_legacy_stdio() {
++    int before = failures;
++    check(legacy_file_descriptor(stdin) == STDIN_FILENO
++        && legacy_file_descriptor(stdout) == STDOUT_FILENO
++        && legacy_file_descriptor(stderr) == STDERR_FILENO, "legacy standard stream descriptors");
++
++    FILE *file = fopen("/proc/self/status", "r");
++    check(reads_status_header(file), "legacy FILE descriptor supports direct read and seek");
++    if (file) fclose(file);
++
++    int descriptor = open("/proc/self/status", O_RDONLY);
++    file = descriptor >= 0 ? fdopen(descriptor, "r") : nullptr;
++    check(file && legacy_file_descriptor(file) == descriptor && reads_status_header(file),
++          "fdopen preserves the legacy FILE descriptor");
++    if (file) fclose(file);
++    else if (descriptor >= 0) close(descriptor);
++
++    file = fopen("/dev/null", "r");
++    if (file) file = freopen("/proc/self/status", "r", file);
++    check(reads_status_header(file), "freopen refreshes the legacy FILE descriptor");
++    if (file) fclose(file);
++
++    file = fopen("/dev/null", "r");
++    errno = 0;
++    FILE *reopened = file ? freopen("/proc/self/status/invalid", "r", file) : nullptr;
++    check(file && !reopened && errno == ENOTDIR, "failed freopen reports errno");
++    if (reopened) fclose(reopened);
++    return failures - before;
++}
++
+ // A part the system running the test can't do (not the bridge): logged with the reason, not counted.
+ static void skip(const char *what, const char *reason) {
+     __android_log_print(ANDROID_LOG_WARN, TAG, "skip %s: %s", what, reason);
+@@ -2649,6 +2697,8 @@ extern "C" int run_all() {
+     check(file && fgets(line, sizeof line, file) && strncmp(line, "Name:", 5) == 0, "fopen + fgets");
+     if (file) fclose(file);
+ 
++    run_legacy_stdio();
++
+     errno = 0;
+     check(strtol("99999999999", nullptr, 10) == 2147483647L && errno == ERANGE, "strtol clamps to 32-bit long + errno");
+ 
+-- 
+2.56.1
+
